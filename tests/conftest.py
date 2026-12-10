@@ -136,6 +136,9 @@ def mock_api(
     api.supports_firmware_install = False
     # Nor does it have the aj4 UI's online firmware check.
     api.supports_online_firmware = False
+    # Per-port watts come with the web read itself here; tests of the
+    # SNMP-without-power supplement opt in.
+    api.supports_web_port_power = False
     api.async_get_info = AsyncMock(
         return_value=SwitchInfo(
             name=MOCK_SYS_NAME, model=MOCK_MODEL, firmware=MOCK_FIRMWARE
