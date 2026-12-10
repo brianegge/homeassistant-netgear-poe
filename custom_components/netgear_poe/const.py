@@ -79,6 +79,16 @@ class FirmwareRelease:
     url: str | None = None
     # Human-readable release notes (KB article).
     notes_url: str | None = None
+    # Reported by the switch's own online check rather than this map: the
+    # switch fetches and verifies the image itself, so Install asks it to
+    # (see async_install_online_firmware) instead of downloading `url`.
+    online: bool = False
+
+
+# How often to ask a switch with an online firmware check (the aj4 UI's
+# file_fwUpdateCheck) whether Netgear has shipped something newer. Each check
+# takes one of the switch's few web sessions and reaches out to Netgear.
+FIRMWARE_CHECK_INTERVAL_HOURS: Final = 6
 
 
 # Latest firmware per model, maintained by hand from Netgear's download pages.
@@ -192,15 +202,14 @@ LATEST_FIRMWARE: Final[dict[str, FirmwareRelease]] = {
         ),
     ),
     # GS728TPv3 / GS728TPPv3 / GS752TPv3 / GS752TPPv3 — one zip for the family.
+    # Only a fallback: these switches answer the online check, which tracks
+    # new releases without this entry being bumped.
     "1.3.6.1.4.1.4526.100.4.69": FirmwareRelease(
-        version="6.2.1.40",
+        version="6.2.1.41",
         url=(
             "https://www.downloads.netgear.com/files/GDC/GS728TPPv3/"
-            "GS728TPv3_GS728TPPv3_GS752TPv3_GS752TPPv3_V6.2.1.40.zip"
+            "GS728TPv3_GS728TPPv3_GS752TPv3_GS752TPPv3_V6.2.1.41.zip"
         ),
-        notes_url=(
-            "https://kb.netgear.com/000070655/"
-            "GS728TPv3-GS728TPPv3-GS752TPv3-GS752TPPv3-Firmware-Version-6-2-1-40"
-        ),
+        notes_url="https://kb.netgear.com/000070848/",
     ),
 }

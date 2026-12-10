@@ -30,11 +30,21 @@ from the switch's own login.html, home.html, js/utility.js and js/url.js
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import re
+from collections.abc import Callable
 from typing import Any
 from urllib.parse import quote
 
-from .api import NetgearError, NetgearPoeApi, _find_port_row, form_body
+from .api import (
+    NetgearError,
+    NetgearPoeApi,
+    _find_port_row,
+    form_body,
+    holds_web_session,
+)
+from .const import FirmwareRelease
 
 _GET_CGI = "get.cgi"
 _SET_CGI = "set.cgi"
@@ -49,11 +59,35 @@ _LOGGER = logging.getLogger(__name__)
 _SPEED_WIRE = {"auto": "Auto", "10": "10", "100": "100", "1000": "1000"}
 _DUPLEX_WIRE = {"half": 0, "full": 1, "auto": 2}
 
+# Online firmware update, per the switch's own Maintenance > Update > Online
+# page (html/maintain_download_online.html, live V6.2.1.40 GS728TPPv3):
+#
+# * get.cgi file_fwUpdateCheck asks Netgear for the newest release and answers
+#   data.package.latest = {file, size, sha256, releaseNotes}; a failed check
+#   answers data.status/msg instead. The version is the _V<a.b.c.d> in file.
+# * set.cgi file_fwDownload {partition, nextActive} has the switch fetch that
+#   image into slot `partition` (0 = image1, 1 = image2) and boot `nextActive`
+#   next; file_fwDownloadStatus reads "downloading"/"progressing" until
+#   "File download done". Idle, it reads "File info failure" with a junk msg.
+# * set.cgi file_fwUploadSet (empty body) then writes it to flash;
+#   file_fwUpdateStatus reads "uploading"/"progressing" until "success".
+# * The page then offers a sys_reboot; it never reboots by itself.
+_ONLINE_VERSION_RE = re.compile(r"_V(\d+\.\d+\.\d+\.\d+)")
+_ONLINE_SLOT_INDEX = {"image1": 0, "image2": 1}
+_ONLINE_POLL_SECONDS = 3
+# 20 MB over the switch's own internet path; 10 min is generous.
+_ONLINE_DOWNLOAD_ATTEMPTS = 200
+# A flash write takes minutes on these switches; allow 20.
+_ONLINE_WRITE_ATTEMPTS = 400
+
 
 class NetgearJsonV2Api(NetgearPoeApi):
     """Async PoE client for the aj4 JSON-CGI web UI (GS728TPPv3 6.2.x)."""
 
     supports_port_speed = True
+    # The switch checks Netgear for new firmware and installs it itself
+    # (see async_check_firmware_update / async_install_online_firmware).
+    supports_online_firmware = True
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -224,3 +258,116 @@ class NetgearJsonV2Api(NetgearPoeApi):
     async def async_logout(self) -> None:
         await super().async_logout()
         self._xsrf = "null"
+
+    async def async_check_firmware_update(self) -> FirmwareRelease | None:
+        """Ask the switch which firmware Netgear currently ships for it.
+
+        Returns the latest release whatever is installed (the caller compares
+        versions), or None when the answer names no versioned image. A check
+        the switch reports as failed (no internet, Netgear unreachable)
+        raises, so the caller keeps what it knew rather than reporting
+        "up to date".
+        """
+        result = await self._authed_request(_GET_CGI, "file_fwUpdateCheck")
+        data = result.get("data")
+        if not isinstance(data, dict):
+            raise NetgearError(f"Unexpected file_fwUpdateCheck response: {result}")
+        if data.get("status"):
+            raise NetgearError(
+                f"Online firmware check failed: {data.get('msg') or data['status']}"
+            )
+        package = data.get("package")
+        latest = package.get("latest") if isinstance(package, dict) else None
+        if not isinstance(latest, dict):
+            return None
+        match = _ONLINE_VERSION_RE.search(str(latest.get("file", "")))
+        if match is None:
+            return None
+        return FirmwareRelease(
+            version=match.group(1),
+            notes_url=str(latest.get("releaseNotes") or "") or None,
+            online=True,
+        )
+
+    async def _async_wait_online(
+        self, cmd: str, done: str, busy: tuple[str, ...], attempts: int
+    ) -> None:
+        """Poll an online-update status read until it reports `done`.
+
+        Any state that is neither busy nor done is a failure, exactly as the
+        switch's own page treats it.
+        """
+        for _ in range(attempts):
+            await asyncio.sleep(_ONLINE_POLL_SECONDS)
+            result = await self._authed_request(_GET_CGI, cmd)
+            data = result.get("data")
+            status = str(data.get("status", "")) if isinstance(data, dict) else ""
+            if status.lower() == done:
+                return
+            if status.lower() not in busy:
+                raise NetgearError(f"Firmware update failed ({cmd}): {status!r}")
+        raise NetgearError(f"Firmware update timed out waiting on {cmd}")
+
+    async def _async_set_ok(self, cmd: str, fields: dict[str, Any]) -> None:
+        """Send an online-update set.cgi command; anything but ok fails."""
+        result = await self._authed_request(_SET_CGI, cmd, self._form_body(fields))
+        if str(result.get("status", "")).lower() != "ok":
+            raise NetgearError(f"{cmd} refused: {result}")
+
+    @holds_web_session
+    async def async_install_online_firmware(
+        self, version: str, progress: Callable[[int], None] | None = None
+    ) -> None:
+        """Have the switch download, flash and boot `version` by itself.
+
+        The image goes into the slot the switch is NOT running, and that slot
+        is set to boot next, so the running firmware stays as a rollback. The
+        same fail-closed checks as the upload path run before the reboot: the
+        new version must be in a slot and be the next boot image. The reboot
+        drops PoE and the switch's own link for around a minute.
+        """
+
+        def report(percent: int) -> None:
+            if progress is not None:
+                progress(percent)
+
+        before = await self.async_get_image_status()
+        target = before.inactive
+        slot = _ONLINE_SLOT_INDEX[target]
+        _LOGGER.info(
+            "%s: online firmware update to %s into %s (running %s from %s)",
+            self.host,
+            version,
+            target,
+            before.versions.get(before.current_active, "?"),
+            before.current_active,
+        )
+        report(5)
+        await self._async_set_ok(
+            "file_fwDownload", {"partition": slot, "nextActive": slot}
+        )
+        await self._async_wait_online(
+            "file_fwDownloadStatus",
+            done="file download done",
+            busy=("downloading", "progressing"),
+            attempts=_ONLINE_DOWNLOAD_ATTEMPTS,
+        )
+        report(30)
+        await self._async_set_ok("file_fwUploadSet", {})
+        await self._async_wait_online(
+            "file_fwUpdateStatus",
+            done="success",
+            busy=("uploading", "progressing"),
+            attempts=_ONLINE_WRITE_ATTEMPTS,
+        )
+        report(60)
+        await self._async_verify_staged(version)
+        await self._async_verify_boot_slot(version)
+        report(70)
+
+        _LOGGER.info("Rebooting %s into %s; PoE will drop briefly", self.host, version)
+        await self._async_reboot()
+        report(80)
+        await self._async_wait_for_firmware(version, progress)
+        report(100)
+        _LOGGER.info("%s is now running firmware %s", self.host, version)
