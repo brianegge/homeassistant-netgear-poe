@@ -101,6 +101,14 @@ class NetgearPoeCoordinator(DataUpdateCoordinator[PoeData]):
         data = await self._async_snmp_poe_data()
         if data is not None:
             self._reset_stall()
+            if (
+                self.link_monitor is not None
+                and self.link_monitor.port_power_available is False
+            ):
+                # SNMP has no per-port power on this switch, but the web UI
+                # does: take the watts from there, keeping SNMP's PoE state.
+                await self._async_add_web_port_power(data)
+                return data
             # This poll read over SNMP, so the web session (if one is held) sat
             # unused; release it once it has been idle long enough. Only the
             # SNMP path does this — a web-fallback poll keeps its session, since
@@ -173,6 +181,36 @@ class NetgearPoeCoordinator(DataUpdateCoordinator[PoeData]):
                 previous[port].alias if port in previous else ""
             )
         return data
+
+    async def _async_add_web_port_power(self, data: PoeData) -> None:
+        """Fill in per-port watts from the web UI when SNMP has no table for them.
+
+        Some switches (GS752TPv2 on 6.0.10.x) implement POWER-ETHERNET-MIB but
+        neither vendor per-port power table, while their web UI reports watts
+        per port. Without this, every poll after the first (which reads the web
+        UI for port names) would replace those watts with None. A failed web
+        read costs only the watts: admin state, detection status and the
+        MIB's total consumption still come from SNMP.
+        """
+        try:
+            web = await self.api.async_get_data()
+        except NetgearAuthError as err:
+            # Same as the web path: a rejected login needs reauth, not silence.
+            raise ConfigEntryAuthFailed(str(err)) from err
+        except NetgearError as err:
+            _LOGGER.debug(
+                "Web read for per-port PoE power failed on %s: %s",
+                self.api.host,
+                err,
+            )
+            return
+        for port, port_data in data.ports.items():
+            web_port = web.ports.get(port)
+            if web_port is not None and web_port.power_watts is not None:
+                port_data.power_watts = web_port.power_watts
+        if web.consumption_watts is not None:
+            # Same basis as the SNMP path with a vendor table: the per-port sum.
+            data.consumption_watts = web.consumption_watts
 
     async def _switch_reachable(self) -> bool:
         """Whether the switch still answers a cheap management read.

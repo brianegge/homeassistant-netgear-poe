@@ -104,6 +104,17 @@ class SnmpLinkMonitor:
         self._rows: dict[str, list[tuple[int, ...]]] = {}
         self._reads: dict[str, int] = {}
 
+    @property
+    def port_power_available(self) -> bool | None:
+        """Whether SNMP can supply per-port watts.
+
+        None until the vendor tables have been probed, False once every
+        candidate answered without rows (the switch has none of them).
+        """
+        if self._power_oid is None:
+            return None
+        return self._power_oid != ""
+
     async def async_get_port_info(self) -> tuple[dict[int, bool], dict[int, str]]:
         """Return ({port: link_up}, {port: name}); empty dicts if SNMP is down."""
         try:

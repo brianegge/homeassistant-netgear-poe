@@ -9,7 +9,12 @@ import pytest
 from homeassistant.core import HomeAssistant
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.netgear_poe.api import NetgearError, PoeData, PoePort
+from custom_components.netgear_poe.api import (
+    NetgearAuthError,
+    NetgearError,
+    PoeData,
+    PoePort,
+)
 from custom_components.netgear_poe.snmp import (
     OID_IF_ALIAS,
     OID_IF_OPER_STATUS,
@@ -99,6 +104,78 @@ async def test_falls_back_to_web_when_snmp_poe_unavailable(
 
     mock_api.async_get_data.assert_called()
     assert coordinator.data.ports[1].power_watts == 6.5  # web figure
+
+
+def snmp_poe_data_without_port_power() -> PoeData:
+    """SNMP PoE data from a switch with no per-port power table."""
+    data = snmp_poe_data()
+    for port in data.ports.values():
+        port.power_watts = None
+    data.consumption_watts = 27.0  # pethMainPseConsumptionPower, whole watts
+    return data
+
+
+async def test_snmp_poll_takes_port_power_from_web_without_power_table(
+    hass: HomeAssistant,
+    mock_api: MagicMock,
+    mock_link_monitor: MagicMock,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """No per-port power over SNMP: later polls keep the web UI's watts."""
+    mock_link_monitor.async_get_poe_data.side_effect = snmp_poe_data_without_port_power
+    mock_link_monitor.port_power_available = False
+    await setup_integration(hass, mock_config_entry)
+    coordinator = mock_config_entry.runtime_data.coordinator
+
+    mock_api.async_get_data.reset_mock()
+    mock_api.async_release_idle_session.reset_mock()
+    await coordinator.async_refresh()
+
+    mock_api.async_get_data.assert_awaited_once()
+    mock_api.async_release_idle_session.assert_not_awaited()
+    assert coordinator.data.ports[1].power_watts == 6.5  # web figure
+    assert coordinator.data.ports[1].admin_enabled is True  # SNMP state
+    assert coordinator.data.consumption_watts == 42.0  # web per-port sum
+
+
+async def test_snmp_poll_keeps_snmp_state_when_web_power_read_fails(
+    hass: HomeAssistant,
+    mock_api: MagicMock,
+    mock_link_monitor: MagicMock,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """A failed web read costs only the watts, not the SNMP poll."""
+    mock_link_monitor.async_get_poe_data.side_effect = snmp_poe_data_without_port_power
+    mock_link_monitor.port_power_available = False
+    await setup_integration(hass, mock_config_entry)
+    coordinator = mock_config_entry.runtime_data.coordinator
+
+    mock_api.async_get_data.side_effect = NetgearError("PoE page hangs")
+    await coordinator.async_refresh()
+
+    assert coordinator.last_update_success is True
+    assert coordinator.poe_stalled is False
+    assert coordinator.data.ports[1].power_watts is None
+    assert coordinator.data.ports[1].detection_status == "delivering"
+    assert coordinator.data.consumption_watts == 27.0
+
+
+async def test_snmp_poll_web_power_read_does_not_hide_auth_failure(
+    hass: HomeAssistant,
+    mock_api: MagicMock,
+    mock_link_monitor: MagicMock,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """A rejected login on the web power read still fails the poll for reauth."""
+    mock_link_monitor.async_get_poe_data.side_effect = snmp_poe_data_without_port_power
+    mock_link_monitor.port_power_available = False
+    await setup_integration(hass, mock_config_entry)
+    coordinator = mock_config_entry.runtime_data.coordinator
+
+    mock_api.async_get_data.side_effect = NetgearAuthError("Login failure")
+    await coordinator.async_refresh()
+
+    assert coordinator.last_update_success is False
 
 
 async def test_first_poll_without_snmp_names_uses_web(
@@ -226,6 +303,7 @@ async def test_reader_without_power_table_uses_main_consumption() -> None:
     monitor.calls.clear()
     await monitor.async_get_poe_data()
     assert not set(PORT_POWER_MW_OIDS) & set(monitor.calls)  # gave up for good
+    assert monitor.port_power_available is False
 
 
 async def test_reader_backs_off_power_table_after_a_timeout() -> None:
