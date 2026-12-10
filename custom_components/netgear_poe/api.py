@@ -336,6 +336,10 @@ class NetgearPoeApi(IdleWebSession):
     # unverified on a live switch, so guessing here could rewrite a port's
     # link config wrong. See NetgearJsonV2Api.async_set_port_speed.
     supports_port_speed = False
+    # The poe_port read carries per-port milliwatts (verified on a GS728TPPv3
+    # 6.2.x), so the coordinator can fill in watts that SNMP lacks. Off on the
+    # other generations: the xui GS728TP's PoE page is the one that hangs.
+    supports_web_port_power = True
 
     def __init__(
         self,

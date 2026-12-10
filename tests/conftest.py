@@ -134,6 +134,9 @@ def mock_api(
     # MagicMock would answer truthy for any attribute; the default fixture
     # models the JSON CGI backend, which cannot flash firmware.
     api.supports_firmware_install = False
+    # Per-port watts come with the web read itself here; tests of the
+    # SNMP-without-power supplement opt in.
+    api.supports_web_port_power = False
     api.async_get_info = AsyncMock(
         return_value=SwitchInfo(
             name=MOCK_SYS_NAME, model=MOCK_MODEL, firmware=MOCK_FIRMWARE

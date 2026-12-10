@@ -44,6 +44,10 @@ VLAN_MEMBERSHIP_STATES: Final[list[str]] = [
 ]
 
 SCAN_INTERVAL_SECONDS: Final = 30
+# Some switches (GS728TPPv3) answer PoE over SNMP but have no per-port power
+# table; on those, per-port watts come from one web poe_port read this often
+# rather than on every poll, keeping routine polls off the web server.
+PORT_POWER_WEB_INTERVAL_SECONDS: Final = 300
 
 # How long a web session may sit unused before a poll logs it out: enough for
 # the next step of a multi-request write to reuse the session. Operations in
