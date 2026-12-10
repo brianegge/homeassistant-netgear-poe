@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
+import json
 import logging
 import re
 import secrets
@@ -336,6 +337,10 @@ class NetgearPoeApi(IdleWebSession):
     # unverified on a live switch, so guessing here could rewrite a port's
     # link config wrong. See NetgearJsonV2Api.async_set_port_speed.
     supports_port_speed = False
+    # The poe_port read carries per-port milliwatts (verified on a GS728TPPv3
+    # 6.2.x), so the coordinator can fill in watts that SNMP lacks. Off on the
+    # other generations: the xui GS728TP's PoE page is the one that hangs.
+    supports_web_port_power = True
 
     def __init__(
         self,
@@ -436,7 +441,13 @@ class NetgearPoeApi(IdleWebSession):
                     self._url(cgi, cmd, params), data=body, headers=headers
                 )
             resp.raise_for_status()
-            return await resp.json(content_type=None)
+            try:
+                return await resp.json(content_type=None)
+            except UnicodeDecodeError:
+                # Some status reads pad a field with uninitialised bytes (the
+                # aj4 file_fwDownloadStatus "msg" when idle); the JSON itself
+                # is fine, so decode leniently rather than lose the reply.
+                return json.loads(await resp.text(errors="replace"))
         except ValueError as err:
             # e.g. an HTML login page from firmware this driver doesn't speak
             raise NetgearError(f"Non-JSON response to {cmd}: {err}") from err

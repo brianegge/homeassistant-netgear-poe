@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import socket
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import timedelta
@@ -33,6 +34,7 @@ from .const import (
     DOMAIN,
     PLATFORMS,
     POE_STALL_THRESHOLD,
+    PORT_POWER_WEB_INTERVAL_SECONDS,
     SCAN_INTERVAL_SECONDS,
     TRAP_MODE_DISABLED,
     TRAP_MODE_LOCAL,
@@ -96,6 +98,10 @@ class NetgearPoeCoordinator(DataUpdateCoordinator[PoeData]):
         # the "PoE controller stalled" problem binary sensor.
         self.poe_stalled = False
         self._poe_stall_count = 0
+        # Per-port watts from the last web poe_port read, for switches whose
+        # SNMP agent has no per-port power (see _async_fill_port_power).
+        self._web_port_power: dict[int, float | None] = {}
+        self._web_port_power_at: float | None = None
 
     async def _async_update_data(self) -> PoeData:
         data = await self._async_snmp_poe_data()
@@ -172,7 +178,42 @@ class NetgearPoeCoordinator(DataUpdateCoordinator[PoeData]):
             port_data.alias = names.get(port) or (
                 previous[port].alias if port in previous else ""
             )
+        await self._async_fill_port_power(data)
         return data
+
+    async def _async_fill_port_power(self, data: PoeData) -> None:
+        """Fill in per-port watts over the web when SNMP has none.
+
+        Read at most every PORT_POWER_WEB_INTERVAL_SECONDS; the polls in
+        between reuse the last reading. A failed read is retried at the next
+        interval, keeping the previous values meanwhile: the power keeps
+        flowing while the web UI is busy.
+        """
+        if not getattr(self.api, "supports_web_port_power", False):
+            return
+        if not data.ports or any(
+            port.power_watts is not None for port in data.ports.values()
+        ):
+            return
+        now = time.monotonic()
+        if (
+            self._web_port_power_at is None
+            or now - self._web_port_power_at >= PORT_POWER_WEB_INTERVAL_SECONDS
+        ):
+            self._web_port_power_at = now
+            try:
+                web = await self.api.async_get_data()
+            except NetgearError as err:
+                _LOGGER.debug(
+                    "Per-port PoE power read on %s failed: %s", self.api.host, err
+                )
+            else:
+                self._web_port_power = {
+                    port: port_data.power_watts for port, port_data in web.ports.items()
+                }
+        for port, watts in self._web_port_power.items():
+            if port in data.ports:
+                data.ports[port].power_watts = watts
 
     async def _switch_reachable(self) -> bool:
         """Whether the switch still answers a cheap management read.
