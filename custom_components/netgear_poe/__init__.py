@@ -203,6 +203,11 @@ class NetgearPoeCoordinator(DataUpdateCoordinator[PoeData]):
             self._web_port_power_at = now
             try:
                 web = await self.api.async_get_data()
+            except NetgearAuthError as err:
+                # SNMP polls never log in, so this read is often the only
+                # place a changed password shows up; ask for reauth rather
+                # than quietly losing the watts.
+                raise ConfigEntryAuthFailed(str(err)) from err
             except NetgearError as err:
                 _LOGGER.debug(
                     "Per-port PoE power read on %s failed: %s", self.api.host, err

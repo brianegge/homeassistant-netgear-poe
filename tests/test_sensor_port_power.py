@@ -7,7 +7,12 @@ from unittest.mock import MagicMock, patch
 from homeassistant.core import HomeAssistant
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.netgear_poe.api import NetgearError, PoeData, PoePort
+from custom_components.netgear_poe.api import (
+    NetgearAuthError,
+    NetgearError,
+    PoeData,
+    PoePort,
+)
 
 from .conftest import make_poe_data, setup_integration
 
@@ -117,3 +122,53 @@ async def test_failed_web_supplement_keeps_last_reading(
 
     assert coordinator.last_update_success
     assert float(hass.states.get(PORT1_POWER).state) == 6.5
+
+
+async def test_gs752tpv2_sequence_keeps_watts_after_first_poll(
+    hass: HomeAssistant,
+    mock_api: MagicMock,
+    mock_link_monitor: MagicMock,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """Issue #66: no ifAlias names and no SNMP per-port power table.
+
+    The first poll goes to the web UI (no names yet); every later poll is
+    SNMP-only. Watts must survive that switch instead of turning null.
+    """
+    mock_api.supports_web_port_power = True
+    mock_link_monitor.async_get_poe_data.side_effect = lambda: snmp_without_port_power()
+    mock_link_monitor.async_get_port_info.return_value = ({1: True, 2: False}, {})
+    await setup_integration(hass, mock_config_entry)
+    coordinator = mock_config_entry.runtime_data.coordinator
+    assert float(hass.states.get(PORT1_POWER).state) == 6.5
+
+    for _ in range(3):
+        await coordinator.async_refresh()
+        await hass.async_block_till_done()
+        assert coordinator.data.ports[1].power_watts == 6.5
+        assert float(hass.states.get(PORT1_POWER).state) == 6.5
+
+
+async def test_web_power_read_auth_failure_starts_reauth(
+    hass: HomeAssistant,
+    mock_api: MagicMock,
+    mock_link_monitor: MagicMock,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """A rejected password on the watts read is not swallowed."""
+    mock_api.supports_web_port_power = True
+    mock_link_monitor.async_get_poe_data.side_effect = lambda: snmp_without_port_power()
+    clock = [1000.0]
+    with patch(
+        "custom_components.netgear_poe.time.monotonic", side_effect=lambda: clock[0]
+    ):
+        await setup_integration(hass, mock_config_entry)
+        coordinator = mock_config_entry.runtime_data.coordinator
+        mock_api.async_get_data.side_effect = NetgearAuthError("bad password")
+        clock[0] += 400
+        await coordinator.async_refresh()
+        await hass.async_block_till_done()
+
+    assert not coordinator.last_update_success
+    flows = hass.config_entries.flow.async_progress()
+    assert any(flow["context"]["source"] == "reauth" for flow in flows)
