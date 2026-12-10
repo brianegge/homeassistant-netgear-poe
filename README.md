@@ -112,6 +112,14 @@ integration re-reads the slot status and refuses to proceed unless the new
 image actually landed in the inactive slot, so the running firmware can't be
 overwritten out from under you.
 
+Switches on the redesigned "aj4" UI (GS728TPPv3-class) check Netgear
+themselves, so the integration asks the switch every 6 hours instead of relying
+on the bundled list. New releases show up in HA without an integration update.
+Install then has the switch download the image itself and write it to the
+inactive slot, set to boot next, the same way its own Maintenance > Update >
+Online page does. The same slot checks run before the reboot. If the switch
+can't reach Netgear, the entity keeps its last answer.
+
 An install takes a few minutes to about ten, and the progress bar advances
 through the upload on every backend. Legacy xui models report the switch's
 own bytes-transferred counter; classic HTML and S350 models count the bytes

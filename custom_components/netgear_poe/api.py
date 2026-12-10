@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
+import json
 import logging
 import re
 import secrets
@@ -440,7 +441,13 @@ class NetgearPoeApi(IdleWebSession):
                     self._url(cgi, cmd, params), data=body, headers=headers
                 )
             resp.raise_for_status()
-            return await resp.json(content_type=None)
+            try:
+                return await resp.json(content_type=None)
+            except UnicodeDecodeError:
+                # Some status reads pad a field with uninitialised bytes (the
+                # aj4 file_fwDownloadStatus "msg" when idle); the JSON itself
+                # is fine, so decode leniently rather than lose the reply.
+                return json.loads(await resp.text(errors="replace"))
         except ValueError as err:
             # e.g. an HTML login page from firmware this driver doesn't speak
             raise NetgearError(f"Non-JSON response to {cmd}: {err}") from err

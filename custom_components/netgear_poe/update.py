@@ -1,6 +1,9 @@
 """Update platform exposing — and installing — the switch's firmware.
 
-Whether a newer firmware is known comes from the hand-maintained
+Switches whose web UI has an online check (the aj4 GS728TPPv3 class) are
+asked every few hours which release Netgear currently ships, and install it
+by having the switch download and flash the image itself. For every other
+switch, whether a newer firmware is known comes from the hand-maintained
 LATEST_FIRMWARE map. On backends that can flash (the classic /base/ web UI),
 the entity also offers Install: it downloads Netgear's zip, extracts the .stk
 image, uploads it to the switch's inactive firmware slot, activates it and
@@ -12,7 +15,9 @@ stays flashed in the other slot as a rollback.
 from __future__ import annotations
 
 import io
+import logging
 import zipfile
+from datetime import datetime, timedelta
 from typing import Any
 
 import aiohttp
@@ -27,13 +32,26 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.event import async_track_time_interval
 
 from . import NetgearPoeConfigEntry
 from .api import NetgearError
-from .const import LATEST_FIRMWARE, FirmwareRelease
+from .const import FIRMWARE_CHECK_INTERVAL_HOURS, LATEST_FIRMWARE, FirmwareRelease
 from .entity import NetgearPoeEntity
 
+_LOGGER = logging.getLogger(__name__)
+
 _DOWNLOAD_TIMEOUT = 120
+
+
+def _is_newer(release: FirmwareRelease, installed: str) -> bool:
+    """Whether `release` is newer than `installed`; unparseable is not."""
+    if not installed:
+        return True
+    try:
+        return AwesomeVersion(release.version) > AwesomeVersion(installed)
+    except AwesomeVersionException:
+        return False
 
 
 def resolve_release(
@@ -47,14 +65,7 @@ def resolve_release(
     false alarm.
     """
     release = LATEST_FIRMWARE.get(sys_object_id) or LATEST_FIRMWARE.get(model)
-    if release is None:
-        return None
-    if not installed:
-        return release
-    try:
-        if AwesomeVersion(release.version) <= AwesomeVersion(installed):
-            return None
-    except AwesomeVersionException:
+    if release is None or not _is_newer(release, installed):
         return None
     return release
 
@@ -113,20 +124,83 @@ class NetgearPoeFirmwareUpdate(NetgearPoeEntity, UpdateEntity):
         self._entry = entry
         self._attr_unique_id = f"{entry.entry_id}_firmware"
         self._attr_installed_version = runtime.firmware or None
-        self._release = resolve_release(
-            runtime.firmware, runtime.sys_object_id, runtime.model
+        self._online_check = bool(
+            getattr(runtime.api, "supports_online_firmware", False)
         )
-        if self._release is None:
-            self._attr_latest_version = runtime.firmware or None
+        self._installing = False
+        self._apply_release(
+            resolve_release(runtime.firmware, runtime.sys_object_id, runtime.model)
+        )
+
+    def _apply_release(self, release: FirmwareRelease | None) -> None:
+        """Show `release` as available (None: up to date) and gate Install."""
+        self._release = release
+        installed = self._entry.runtime_data.firmware
+        if release is None:
+            self._attr_latest_version = installed or None
+            self._attr_release_url = None
+            self._attr_supported_features = UpdateEntityFeature(0)
             return
-        self._attr_latest_version = self._release.version
-        self._attr_release_url = self._release.notes_url
-        if self._release.url and getattr(
-            runtime.api, "supports_firmware_install", False
-        ):
-            self._attr_supported_features = (
-                UpdateEntityFeature.INSTALL | UpdateEntityFeature.PROGRESS
+        self._attr_latest_version = release.version
+        self._attr_release_url = release.notes_url
+        api = self._entry.runtime_data.api
+        installable = (
+            getattr(api, "supports_online_firmware", False)
+            if release.online
+            else bool(release.url) and getattr(api, "supports_firmware_install", False)
+        )
+        self._attr_supported_features = (
+            UpdateEntityFeature.INSTALL | UpdateEntityFeature.PROGRESS
+            if installable
+            else UpdateEntityFeature(0)
+        )
+
+    async def async_added_to_hass(self) -> None:
+        """Start the periodic online check on switches that have one."""
+        await super().async_added_to_hass()
+        if not self._online_check:
+            return
+        self.async_on_remove(
+            async_track_time_interval(
+                self.hass,
+                self._async_scheduled_check,
+                timedelta(hours=FIRMWARE_CHECK_INTERVAL_HOURS),
             )
+        )
+        self._entry.async_create_background_task(
+            self.hass,
+            self._async_check_online(),
+            f"netgear_poe firmware check {self._entry.entry_id}",
+        )
+
+    async def _async_scheduled_check(self, _now: datetime) -> None:
+        await self._async_check_online()
+
+    async def _async_check_online(self) -> None:
+        """Ask the switch what Netgear ships now and update the entity.
+
+        A failed check keeps the previous answer: no internet on the switch
+        must not turn a known update into "up to date", or vice versa.
+        """
+        if self._installing:
+            return
+        api = self._entry.runtime_data.api
+        try:
+            release = await api.async_check_firmware_update()
+        except NetgearError as err:
+            _LOGGER.debug("Online firmware check on %s failed: %s", api.host, err)
+            return
+        finally:
+            release_idle = getattr(api, "async_release_idle_session", None)
+            if release_idle is not None:
+                await release_idle()
+        installed = self._entry.runtime_data.firmware
+        if release is not None and not _is_newer(release, installed):
+            release = None
+        if self._installing:
+            return
+        self._apply_release(release)
+        self.async_write_ha_state()
 
     async def async_install(
         self, version: str | None, backup: bool, **kwargs: Any
@@ -140,8 +214,9 @@ class NetgearPoeFirmwareUpdate(NetgearPoeEntity, UpdateEntity):
         the end, dropping PoE (cameras, APs) and its own link.
         """
         release = self._release
-        if release is None or not release.url:
+        if release is None or not (release.url or release.online):
             raise HomeAssistantError("No downloadable firmware known for this switch")
+        self._installing = True
         self._report_progress(1)
         coordinator = self.coordinator
         poll_interval = coordinator.update_interval
@@ -151,23 +226,33 @@ class NetgearPoeFirmwareUpdate(NetgearPoeEntity, UpdateEntity):
         # first 30 s of the install.
         coordinator.update_interval = None
         coordinator._unschedule_refresh()
+        api = self._entry.runtime_data.api
         try:
-            filename, image = await self._async_download(release.url)
-            self._report_progress(10)
-            await self._entry.runtime_data.api.async_install_firmware(
-                image,
-                release.version,
-                filename=filename,
-                progress=self._report_progress,
-            )
+            if release.online:
+                # The switch fetches (and checks) the image from Netgear itself.
+                await api.async_install_online_firmware(
+                    release.version, progress=self._report_progress
+                )
+            else:
+                filename, image = await self._async_download(release.url)
+                self._report_progress(10)
+                await api.async_install_firmware(
+                    image,
+                    release.version,
+                    filename=filename,
+                    progress=self._report_progress,
+                )
         except NetgearError as err:
             raise HomeAssistantError(f"Firmware install failed: {err}") from err
         finally:
+            self._installing = False
             coordinator.update_interval = poll_interval  # resume polling
             self._attr_in_progress = False
             self._attr_update_percentage = None
             self.async_write_ha_state()
         self._note_installed(release.version)
+        self._apply_release(None)
+        self.async_write_ha_state()
         await self.coordinator.async_request_refresh()
 
     async def _async_download(self, url: str) -> tuple[str, bytes]:

@@ -369,3 +369,114 @@ async def test_update_entity_install_failure_surfaces(
     assert state.state == "on"
     assert state.attributes["installed_version"] == MOCK_FIRMWARE
     assert state.attributes["in_progress"] is False
+
+
+# --- online check (aj4 switches ask Netgear themselves) ----------------------
+
+ONLINE_RELEASE = FirmwareRelease(
+    version="9.9.9.9", notes_url="https://kb.example.com/online", online=True
+)
+
+
+async def test_online_check_offers_switch_side_install(
+    hass: HomeAssistant,
+    mock_api: MagicMock,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """The switch's own check surfaces a release the map does not know.
+
+    Install then hands the version to the switch (no download in HA), and
+    the entity reads up to date afterwards.
+    """
+    mock_api.supports_online_firmware = True
+    mock_api.async_check_firmware_update = AsyncMock(return_value=ONLINE_RELEASE)
+    mock_api.async_install_online_firmware = AsyncMock()
+    session = _download_session(b"")
+
+    with patch(
+        "custom_components.netgear_poe.update.async_get_clientsession",
+        return_value=session,
+    ):
+        await setup_integration(hass, mock_config_entry)
+        await hass.async_block_till_done()
+
+        state = hass.states.get(UPDATE_ENTITY)
+        assert state.state == "on"
+        assert state.attributes["latest_version"] == "9.9.9.9"
+        assert state.attributes["release_url"] == ONLINE_RELEASE.notes_url
+        assert state.attributes["supported_features"] & UpdateEntityFeature.INSTALL
+        mock_api.async_release_idle_session.assert_awaited()
+
+        await hass.services.async_call(
+            "update", "install", {"entity_id": UPDATE_ENTITY}, blocking=True
+        )
+
+    session.get.assert_not_called()
+    mock_api.async_install_online_firmware.assert_awaited_once()
+    assert mock_api.async_install_online_firmware.await_args.args == ("9.9.9.9",)
+    state = hass.states.get(UPDATE_ENTITY)
+    assert state.state == "off"
+    assert state.attributes["installed_version"] == "9.9.9.9"
+
+
+async def test_online_check_up_to_date(
+    hass: HomeAssistant,
+    mock_api: MagicMock,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """The latest release being the installed one reads as up to date."""
+    mock_api.supports_online_firmware = True
+    mock_api.async_check_firmware_update = AsyncMock(
+        return_value=FirmwareRelease(version=MOCK_FIRMWARE, online=True)
+    )
+    await setup_integration(hass, mock_config_entry)
+    await hass.async_block_till_done()
+
+    state = hass.states.get(UPDATE_ENTITY)
+    assert state.state == "off"
+    assert state.attributes["latest_version"] == MOCK_FIRMWARE
+    assert not state.attributes["supported_features"] & UpdateEntityFeature.INSTALL
+
+
+async def test_online_check_supersedes_older_map_entry(
+    hass: HomeAssistant,
+    mock_api: MagicMock,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """When the switch says it is current, a stale map entry is not shown."""
+    mock_api.supports_online_firmware = True
+    mock_api.async_check_firmware_update = AsyncMock(return_value=None)
+    with patch.dict(
+        "custom_components.netgear_poe.const.LATEST_FIRMWARE",
+        {MOCK_MODEL: NEW_RELEASE},
+        clear=False,
+    ):
+        await setup_integration(hass, mock_config_entry)
+        await hass.async_block_till_done()
+
+    state = hass.states.get(UPDATE_ENTITY)
+    assert state.state == "off"
+
+
+async def test_failed_online_check_keeps_map_answer(
+    hass: HomeAssistant,
+    mock_api: MagicMock,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """No internet on the switch must not hide a release the map knows."""
+    mock_api.supports_online_firmware = True
+    mock_api.async_check_firmware_update = AsyncMock(
+        side_effect=NetgearError("Online firmware check failed: no route")
+    )
+    with patch.dict(
+        "custom_components.netgear_poe.const.LATEST_FIRMWARE",
+        {MOCK_MODEL: NEW_RELEASE},
+        clear=False,
+    ):
+        await setup_integration(hass, mock_config_entry)
+        await hass.async_block_till_done()
+
+    state = hass.states.get(UPDATE_ENTITY)
+    assert state.state == "on"
+    assert state.attributes["latest_version"] == "9.9.9.9"
+    mock_api.async_release_idle_session.assert_awaited()

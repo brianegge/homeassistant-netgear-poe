@@ -134,6 +134,8 @@ def mock_api(
     # MagicMock would answer truthy for any attribute; the default fixture
     # models the JSON CGI backend, which cannot flash firmware.
     api.supports_firmware_install = False
+    # Nor does it have the aj4 UI's online firmware check.
+    api.supports_online_firmware = False
     # Per-port watts come with the web read itself here; tests of the
     # SNMP-without-power supplement opt in.
     api.supports_web_port_power = False
